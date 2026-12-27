@@ -20,23 +20,36 @@ export default async function TenantsPage({
   const { building } = await searchParams;
   await requireModuleView("tenants");
   const supabase = await createClient();
-  const [{ data }, { data: docs }, { data: contracts }, { data: rooms }, { data: buildings }] =
-    await Promise.all([
-      supabase.from("tenants").select("*").order("full_name"),
-      supabase.from("tenant_documents").select("tenant_id"),
-      supabase
-        .from("contracts")
-        .select("tenant_id, rooms(room_number, building_id, buildings(name))")
-        .eq("status", "active"),
-      supabase.from("rooms").select("id, room_number, building_id, buildings(name)").order("room_number"),
-      supabase.from("buildings").select("*").order("name"),
-    ]);
+  const [
+    { data },
+    { data: docs },
+    { data: contracts },
+    { data: rooms },
+    { data: buildings },
+    { data: openInvoices },
+  ] = await Promise.all([
+    supabase.from("tenants").select("*").order("full_name"),
+    supabase.from("tenant_documents").select("tenant_id"),
+    supabase
+      .from("contracts")
+      .select("tenant_id, rooms(room_number, building_id, buildings(name))")
+      .eq("status", "active"),
+    supabase.from("rooms").select("id, room_number, building_id, buildings(name)").order("room_number"),
+    supabase.from("buildings").select("*").order("name"),
+    supabase.from("invoices").select("tenant_id").in("status", ["unpaid", "partial"]),
+  ]);
 
   const list = (data ?? []) as Tenant[];
   const buildingList = (buildings ?? []) as Building[];
   const docCount = new Map<string, number>();
   (docs ?? []).forEach((d: { tenant_id: string }) => {
     docCount.set(d.tenant_id, (docCount.get(d.tenant_id) ?? 0) + 1);
+  });
+
+  // บิลค้างชำระต่อผู้เช่า — ใช้เตือนก่อนลบ (ลบแล้วชื่อหายจากบิล + ผู้เช่าไม่เห็นบิลใน LINE)
+  const openCount = new Map<string, number>();
+  (openInvoices ?? []).forEach((i: { tenant_id: string | null }) => {
+    if (i.tenant_id) openCount.set(i.tenant_id, (openCount.get(i.tenant_id) ?? 0) + 1);
   });
 
   // ห้องทั้งหมด → ตัวเลือกในฟอร์ม + map id → อาคาร/ห้อง
@@ -168,7 +181,11 @@ export default async function TenantsPage({
                             <EditTenantButton tenant={t} rooms={roomOpts} />
                             <DeleteButton
                               action={deleteTenant.bind(null, t.id)}
-                              confirmText={`ลบผู้เช่า "${t.full_name}"?`}
+                              confirmText={
+                                openCount.has(t.id)
+                                  ? `"${t.full_name}" ยังมีบิลค้างชำระ ${openCount.get(t.id)} ใบ\n\nถ้าลบ ชื่อจะหายจากบิล และส่งบิลทาง LINE ไม่ได้\nถ้าแค่ต้องการแก้ข้อมูล ให้กด "แก้ไข" แทน\n\nยืนยันลบผู้เช่า?`
+                                  : `ลบผู้เช่า "${t.full_name}"?`
+                              }
                             />
                           </div>
                         </td>

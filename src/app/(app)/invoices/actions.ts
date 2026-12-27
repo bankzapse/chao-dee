@@ -10,6 +10,7 @@ import type { FormState } from "@/components/action-form";
 import type { PaymentMethod } from "@/lib/types";
 import { money } from "@/lib/num";
 import { dbErrorMessage, NO_ROWS_MESSAGE } from "@/lib/db-error";
+import { relinkTenant } from "@/lib/invoice-tenant";
 
 /** true ถ้า error เกิดจากคอลัมน์ยังไม่มี (prod ยังไม่ได้รัน migration ใหม่) */
 function isMissingColumn(msg?: string): boolean {
@@ -19,6 +20,7 @@ type ContractLike = {
   id: string;
   room_id: string;
   tenant_id: string;
+  start_date: string;
   rent_amount: number;
   occupant_count?: number;
   late_fee?: number;
@@ -30,13 +32,13 @@ async function loadActiveContracts(supabase: Awaited<ReturnType<typeof createCli
   let res = await supabase
     .from("contracts")
     .select(
-      "id, room_id, tenant_id, rent_amount, occupant_count, late_fee, rooms(water_rate, water_mode, water_flat_per_person, electricity_rate)"
+      "id, room_id, tenant_id, start_date, rent_amount, occupant_count, late_fee, rooms(water_rate, water_mode, water_flat_per_person, electricity_rate)"
     )
     .eq("status", "active");
   if (isMissingColumn(res.error?.message)) {
     res = (await supabase
       .from("contracts")
-      .select("id, room_id, tenant_id, rent_amount, rooms(water_rate, electricity_rate)")
+      .select("id, room_id, tenant_id, start_date, rent_amount, rooms(water_rate, electricity_rate)")
       .eq("status", "active")) as typeof res;
   }
   return (res.data ?? []) as unknown as ContractLike[];
@@ -199,6 +201,7 @@ export async function generateInvoices(period: string): Promise<FormState> {
 /**
  * คำนวณยอดบิลใหม่จากค่าปัจจุบันของห้อง (ค่าเช่า/น้ำ/ไฟ/จอดรถ/ขยะ)
  * ใช้เมื่อแก้ค่าขยะ/ค่าจอดรถ "หลัง" ออกบิลไปแล้ว — เดิมต้องลบบิลทิ้งแล้วออกใหม่
+ * และผูกผู้เช่ากลับให้บิลที่ชื่อหาย (ดู relinkTenant)
  * ทำเฉพาะบิลที่ยัง "ค้างชำระ" เท่านั้น (บิลที่จ่ายบางส่วน/จ่ายแล้ว ไม่แตะ เพื่อไม่ให้ยอดกับสถานะเพี้ยน)
  */
 export async function recalcInvoices(period: string): Promise<FormState> {
@@ -208,7 +211,7 @@ export async function recalcInvoices(period: string): Promise<FormState> {
 
   const { data: invs } = await supabase
     .from("invoices")
-    .select("id, room_id, other_amount, discount")
+    .select("id, room_id, tenant_id, issue_date, other_amount, discount")
     .eq("period", period)
     .eq("status", "unpaid");
   if (!invs || invs.length === 0) {
@@ -221,7 +224,14 @@ export async function recalcInvoices(period: string): Promise<FormState> {
 
   let updated = 0;
   const failed: string[] = [];
-  for (const inv of invs as { id: string; room_id: string; other_amount: number; discount: number }[]) {
+  for (const inv of invs as {
+    id: string;
+    room_id: string;
+    tenant_id: string | null;
+    issue_date: string;
+    other_amount: number;
+    discount: number;
+  }[]) {
     const c = byRoom.get(inv.room_id);
     if (!c) continue;
     const ch = computeCharges(c as ContractLike, ctx);
@@ -237,6 +247,7 @@ export async function recalcInvoices(period: string): Promise<FormState> {
       parking_amount: ch.parkingAmount,
       garbage_amount: ch.garbageAmount,
       total_amount: Math.max(0, ch.charges + extra),
+      ...relinkTenant(inv, c),
     };
 
     // ไม่มี fallback ตัดคอลัมน์แล้ว — ของเดิมคิดยอดใหม่โดยไม่รวมค่าจอดรถ/ค่าขยะ
